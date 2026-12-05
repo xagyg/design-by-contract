@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <PackageId>DesignByContract</PackageId>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;NU5100;NU5128</NoWarn>
+    <Description>Design by Contract for .NET: compiler-checked [Requires], [Ensures] and [Invariant] contracts, verified by a Roslyn analyzer and woven into IL at build time by a Fody add-in. Set &lt;ContractLevel&gt; (None, Preconditions, PreAndPost, All) in your project file.</Description>
+    <!-- Fody is a dependency of the package, but must not run on this project itself. -->
+    <DisableFody>true</DisableFody>
+    <AnalyzerOutput>$(MSBuildThisFileDirectory)../DesignByContract.Analyzers/bin/$(Configuration)/netstandard2.0/DesignByContract.Analyzers.dll</AnalyzerOutput>
+    <WeaverOutput>$(MSBuildThisFileDirectory)../DesignByContract.Fody/bin/$(Configuration)/netstandard2.0/DesignByContract.Fody.dll</WeaverOutput>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Build-only parts: built first, packed into analyzers/ and weaver/, never referenced. -->
+    <ProjectReference Include="../DesignByContract.Analyzers/DesignByContract.Analyzers.csproj" ReferenceOutputAssembly="false" />
+    <ProjectReference Include="../DesignByContract.Fody/DesignByContract.Fody.csproj" ReferenceOutputAssembly="false" />
+    <PackageReference Include="Fody" Version="6.9.3" PrivateAssets="none" />
+    <None Include="$(AnalyzerOutput)" Pack="true" PackagePath="analyzers/dotnet/cs" Visible="false" />
+    <None Include="$(WeaverOutput)" Pack="true" PackagePath="weaver" Visible="false" />
+    <None Include="build/**" Pack="true" PackagePath="build" />
+    <None Include="../../README.md" Pack="true" PackagePath="/" />
+  </ItemGroup>
+</Project>

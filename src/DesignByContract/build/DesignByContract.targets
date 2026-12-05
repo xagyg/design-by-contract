@@ -1,0 +1,14 @@
+<Project>
+  <!--
+    ContractLevel controls which contracts are woven into this assembly (Eiffel-style):
+      None          - no checks
+      Preconditions - [Requires] only
+      PreAndPost    - [Requires] and [Ensures]
+      All           - [Requires], [Ensures] and [Invariant]  (default)
+    Example: <ContractLevel Condition="'$(Configuration)' == 'Release'">Preconditions</ContractLevel>
+  -->
+  <PropertyGroup>
+    <ContractLevel Condition="'$(ContractLevel)' == ''">All</ContractLevel>
+    <DefineConstants>$(DefineConstants);DBC_LEVEL_$(ContractLevel.ToUpperInvariant())</DefineConstants>
+  </PropertyGroup>
+</Project>

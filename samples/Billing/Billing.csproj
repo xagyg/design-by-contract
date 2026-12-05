@@ -1,0 +1,10 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <!-- None | Preconditions | PreAndPost | All (default) -->
+    <ContractLevel>All</ContractLevel>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="DesignByContract" Version="$(DbcVersion)" />
+  </ItemGroup>
+</Project>

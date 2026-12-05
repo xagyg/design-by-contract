@@ -1,0 +1,5 @@
+<Project>
+  <ItemGroup>
+    <WeaverFiles Include="$(MSBuildThisFileDirectory)..\weaver\DesignByContract.Fody.dll" />
+  </ItemGroup>
+</Project>

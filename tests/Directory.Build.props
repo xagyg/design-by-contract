@@ -1,0 +1,10 @@
+<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+  <PropertyGroup>
+    <!-- Consume the locally built packages from ../artifacts; keep them out of the global NuGet cache. -->
+    <RestorePackagesPath>$(MSBuildThisFileDirectory)../.packages</RestorePackagesPath>
+    <IsPackable>false</IsPackable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <DbcVersion>$(Version)</DbcVersion>
+  </PropertyGroup>
+</Project>
