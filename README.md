@@ -10,12 +10,14 @@ returns errors. There is one kind of contract and one switch to decide how much 
 
 ## Install
 
-Until the package is on nuget.org, add the folder that holds the `.nupkg` as a package source
-(once per machine), then reference it:
+Until the package is on nuget.org, add the folder that holds the `.nupkg` (the repository's
+`artifacts` folder after a build) as a package source, once per machine, then reference it:
 
 ```
-dotnet nuget add source E:\dev\dbc\artifacts -n dbc-local
+dotnet nuget add source <path-to-repo>/artifacts -n dbc-local
 ```
+
+Projects inside this repository need no setup: its `nuget.config` already points at `./artifacts`.
 
 ```xml
 <ItemGroup>
