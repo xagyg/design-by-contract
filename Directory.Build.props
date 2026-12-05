@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup>
+    <Version>1.0.0</Version>
+    <Authors>Brad</Authors>
+    <Description>Design by Contract for .NET: compiler-checked preconditions, postconditions and class invariants, woven into IL at build time.</Description>
+    <PackageTags>design-by-contract;contracts;dbc;preconditions;postconditions;invariants;fody;eiffel</PackageTags>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <LangVersion>latest</LangVersion>
+    <Nullable>enable</Nullable>
+    <PackageOutputPath>$(MSBuildThisFileDirectory)artifacts</PackageOutputPath>
+  </PropertyGroup>
+</Project>

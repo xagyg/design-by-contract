@@ -1,0 +1,200 @@
+# DesignByContract
+
+Design by Contract for .NET, in the style of Eiffel. You write preconditions, postconditions and class
+invariants as ordinary C# methods. A Roslyn analyzer checks them at compile time, and a Fody weaver
+inserts the checks into your assembly at build time.
+
+Contracts describe **correctness**: a violation is always a bug in the caller (precondition) or in the
+implementation (postcondition, invariant). Business rules and input validation stay ordinary code that
+returns errors. There is one kind of contract and one switch to decide how much of it is checked.
+
+## Install
+
+Until the package is on nuget.org, add the folder that holds the `.nupkg` as a package source
+(once per machine), then reference it:
+
+```
+dotnet nuget add source E:\dev\dbc\artifacts -n dbc-local
+```
+
+```xml
+<ItemGroup>
+  <PackageReference Include="DesignByContract" Version="1.0.0" />
+</ItemGroup>
+```
+
+That one package contains everything:
+
+| Part | Where it runs |
+|---|---|
+| `[Requires]`, `[Ensures]`, `[Invariant]`, `[SkipInvariant]`, `Old<T>`, the exceptions and a small runtime | Your app, at run time |
+| Roslyn analyzer (DBC001 to DBC009) | The compiler |
+| Fody weaver | Your build only. Projects that reference your library get the runtime, but are not woven themselves. |
+
+Fody creates `FodyWeavers.xml` on the first build; it should contain `<DesignByContract />`.
+
+## Write contracts
+
+There are two ways to write a contract, and you can mix them on the same method.
+
+### Expressions (on a `partial` class)
+
+```csharp
+using DesignByContract;
+
+[Invariant("Balance >= -OverdraftLimit")]
+public partial class BankAccount
+{
+    public decimal Balance { get; private set; }
+    public decimal OverdraftLimit { get; }
+
+    [Requires("amount > 0")]
+    [Ensures("Balance == old.Balance + amount")]
+    public void Deposit(decimal amount) => Balance += amount;
+
+    [Ensures("result == Balance")]
+    public decimal GetBalance() => Balance;
+}
+```
+
+In an expression you can use the method's parameters (values as passed in), any member of the class,
+`old` (in `[Ensures]`: the object as it was on entry) and `result` (in `[Ensures]`: the return value,
+or `T` for `Task<T>`). Class-level `[Invariant("...")]` declares an invariant.
+
+These strings are **still compile-time checked**. A source generator turns each expression into a hidden
+method on the partial class, so a typo or a type error is an ordinary compiler error, reported at the
+right place inside the attribute's string:
+
+```
+BankAccount.cs(5,18): error CS0103: The name 'Balanse' does not exist in the current context
+```
+
+What strings don't get: rename refactorings and Find References don't look inside them.
+
+### Named contract methods
+
+```csharp
+public class Invoice
+{
+    [Requires(nameof(AmountPositive))]
+    [Ensures(nameof(TotalIncreasedByAmount))]
+    public void AddLine(string description, decimal amount) { ... }
+
+    private static bool AmountPositive(decimal amount) => amount > 0;
+    private bool TotalIncreasedByAmount(decimal amount, Old<Invoice> old) => Total == old.Value.Total + amount;
+
+    [Invariant]
+    private bool TotalIsSumOfLines() => Total == lines.Sum(l => l.Amount);
+}
+```
+
+Use these for longer logic, for contracts you want to reuse or call yourself, or when the class can't be partial.
+
+### Method name or expression?
+
+* `nameof(X)` always names a method (DBC001 if `X` is not a method).
+* A string that is a single identifier naming a method on the class, such as `"CanWithdraw"`, names that
+  method (with a DBC006 suggestion to use `nameof`).
+* Every other string is an expression. That includes a single identifier that is not a method,
+  such as `"IsOpen"` for a `bool` property.
+
+**Named contract method parameters** are matched by name and type:
+
+* `[Requires]`: any by-value parameters of the guarded method.
+* `[Ensures]`: the same, with the values **as they were passed in**; plus `result` (the return value, or
+  `T` for `Task<T>`); plus one `Old<ThisType>`, a snapshot of the object taken on entry.
+* A contract on a static method or a constructor precondition must be a static method (an expression there can only use parameters and static members).
+* Contract methods must return `bool`, be non-generic and not overloaded. Any visibility works; keep them private.
+
+**`Old<T>` is a shallow copy** (`MemberwiseClone`). Value-type fields, strings and records keep their old
+values; a mutable collection is shared with the live object. Keep a count or an immutable value if
+a postcondition needs the old state of a collection (see `LineCount` above).
+
+## Invariants: where they are checked
+
+You never call an `[Invariant]` method. The weaver checks every invariant of the class, plus those of
+woven base classes:
+
+* at the end of every constructor;
+* on entry to and on successful exit from every **public instance method and property setter**.
+
+Not checked: getters, private/internal/protected methods, static methods, `ToString`/`Equals`/`GetHashCode`,
+contract methods themselves, members marked `[SkipInvariant]`, and calls an object makes on itself
+(`Transfer` calling `this.Withdraw` checks once, at the outer call). If a method throws, its exit checks
+are skipped; a broken object is then caught on entry to its next public call.
+
+While a contract is being evaluated, no other contracts are checked (so an invariant can call public methods).
+
+## Choose the check level
+
+One MSBuild property per project, as in Eiffel:
+
+```xml
+<PropertyGroup>
+  <ContractLevel>All</ContractLevel>                    <!-- default -->
+  <ContractLevel Condition="'$(Configuration)' == 'Release'">Preconditions</ContractLevel>
+</PropertyGroup>
+```
+
+| Level | Checks woven |
+|---|---|
+| `None` | nothing (zero cost) |
+| `Preconditions` | `[Requires]` |
+| `PreAndPost` | `[Requires]`, `[Ensures]` |
+| `All` | `[Requires]`, `[Ensures]`, `[Invariant]` |
+
+Unchecked contracts are not in the IL at all. The level is also exposed as a compilation symbol
+(`DBC_LEVEL_ALL`, `DBC_LEVEL_PRECONDITIONS`, ...).
+
+## Async methods
+
+For methods returning `Task` or `Task<T>`, preconditions and the entry invariant run synchronously,
+before the task is returned. Postconditions and the exit invariant run when the task completes
+successfully, and a violation faults the returned task.
+
+## Violations
+
+`PreconditionViolationException`, `PostconditionViolationException` and `InvariantViolationException`
+derive from `ContractViolationException`, which has `Kind`, `Member` and `Contract`:
+
+```
+Precondition 'AmountPositive' failed in Invoice.AddLine(String, Decimal). The caller has a bug.
+```
+
+Do not catch these to drive program logic.
+
+## Analyzer diagnostics
+
+| Id | Meaning |
+|---|---|
+| DBC001 | Contract method not found on the type |
+| DBC002 | Contract method does not return `bool` |
+| DBC003 | Contract parameter does not match (name/type), or `result` used where there is none |
+| DBC004 | `[Invariant]` must be a parameterless, non-generic instance method of a class returning `bool` |
+| DBC005 | Contract must be static (static method, or constructor precondition) |
+| DBC006 | Warning: use `nameof(...)` instead of a string |
+| DBC007 | Contract method is overloaded or generic |
+| DBC008 | Bad `Old<T>`: wrong `T`, used twice, in a precondition, or on a static method/constructor |
+| DBC009 | Contracts on abstract/interface members or structs |
+| DBC010 | Expression contract on a class that is not `partial` (the class and any class containing it) |
+| DBC011 | Expression contract on a generic method (use a named contract method) |
+
+## Limitations (v1)
+
+* Classes only (no structs or interfaces). Contracts are not inherited by overrides.
+* Expression contracts need the .NET 8 SDK or Visual Studio 17.8 or later (Roslyn 4.8 source generators).
+* Postconditions/invariants on *generic* async methods are rejected by the weaver.
+* `ref`/`out` parameters cannot be used in contracts.
+* `ValueTask` methods are treated as ordinary methods (postconditions run when the method returns).
+* Invariants are inherited only from base classes in assemblies that were also woven.
+
+## Build from source
+
+```bash
+./build.sh     # or .\build.ps1 on Windows: packs the package to ./artifacts, then runs the analyzer and weaving tests
+```
+
+* `src/DesignByContract` the package (runtime plus `build/` files); it packs the analyzer and weaver from the two projects next to it
+* `samples/Billing` Invoice, BankAccount and SavingsAccount
+* `tests/DesignByContract.Tests` weaving tests against the packed package
+* `tests/DesignByContract.Analyzers.Tests` analyzer tests
