@@ -1,4 +1,4 @@
-# DesignByContract
+# Design By Contract for .NET
 
 Design by Contract for .NET, in the style of Eiffel. You write preconditions, postconditions and class
 invariants as ordinary C# methods. A Roslyn analyzer checks them at compile time, and a Fody weaver
