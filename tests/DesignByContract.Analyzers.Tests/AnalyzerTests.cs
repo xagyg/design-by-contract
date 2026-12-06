@@ -214,15 +214,79 @@ public class AnalyzerTests
     }
 
     [Fact]
-    public async Task Abstract_method_is_DBC009()
+    public async Task Struct_is_DBC009()
     {
         var ids = await Diagnose("""
-            public abstract class C
+            public struct S
             {
-                [Requires(nameof(Check))] public abstract void M();
+                [Requires(nameof(Check))] public void M() { }
                 private bool Check() => true;
             }
             """);
         Assert.Equal(new[] { "DBC009" }, ids);
+    }
+
+    [Fact]
+    public async Task Interface_and_abstract_contracts_are_fine()
+    {
+        var ids = await Diagnose("""
+            public interface IAccount
+            {
+                decimal Balance { get; }
+                [Requires("amount > 0")] [Ensures("Balance == old.Balance + amount")] void Deposit(decimal amount);
+                [Requires(nameof(CanWithdraw))] void Withdraw(decimal amount);
+                bool CanWithdraw(decimal amount);
+            }
+
+            public abstract class Shape
+            {
+                [Ensures(nameof(Positive))] public abstract double Area();
+                private static bool Positive(double result) => result > 0;
+            }
+            """);
+        Assert.Empty(ids);
+    }
+
+    [Fact]
+    public async Task Override_adding_precondition_to_contracted_member_is_DBC012()
+    {
+        var ids = await Diagnose("""
+            public interface IAccount
+            {
+                [Requires("amount > 0")] void Deposit(decimal amount);
+            }
+
+            public class Account : IAccount
+            {
+                [Requires(nameof(Small))] public void Deposit(decimal amount) { }
+                private static bool Small(decimal amount) => amount < 100;
+            }
+
+            public abstract class Base
+            {
+                [Ensures(nameof(Ok))] public abstract void Run(int x);
+                private static bool Ok() => true;
+            }
+
+            public class Derived : Base
+            {
+                [Requires(nameof(Positive))] public override void Run(int x) { }
+                private static bool Positive(int x) => x > 0;
+            }
+            """);
+        Assert.Equal(new[] { "DBC012", "DBC012" }, ids);
+    }
+
+    [Fact]
+    public async Task Precondition_on_override_of_uncontracted_member_is_DBC013_warning()
+    {
+        var ids = await Diagnose("""
+            public class Thing : System.IComparable<Thing>
+            {
+                [Requires(nameof(NotNull))] public int CompareTo(Thing? other) => 0;
+                private static bool NotNull(Thing? other) => other != null;
+            }
+            """);
+        Assert.Equal(new[] { "DBC013" }, ids);
     }
 }

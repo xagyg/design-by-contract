@@ -21,21 +21,21 @@ internal sealed class MethodWeaver
     private readonly RuntimeRefs rt;
     private readonly TypeDefinition type;
     private readonly MethodDefinition method;
-    private readonly List<MethodDefinition> pre;
-    private readonly List<MethodDefinition> post;
+    private readonly List<ContractRef> pre;
+    private readonly List<ContractRef> post;
     private readonly MethodDefinition core;
     private readonly MethodBody body;
     private readonly bool isCtor;
     private readonly TypeReference taskResultType;
     private readonly bool isTask;
     private readonly string member;
-    private readonly Dictionary<string, VariableDefinition> copies = new Dictionary<string, VariableDefinition>();
+    private readonly Dictionary<int, VariableDefinition> copies = new Dictionary<int, VariableDefinition>();
+    private readonly Dictionary<string, VariableDefinition> olds = new Dictionary<string, VariableDefinition>();
     private VariableDefinition outer;
     private VariableDefinition result;
-    private VariableDefinition old;
 
     public MethodWeaver(ModuleWeaver weaver, RuntimeRefs rt, TypeDefinition type, MethodDefinition method,
-        List<MethodDefinition> pre, List<MethodDefinition> post, MethodDefinition core)
+        List<ContractRef> pre, List<ContractRef> post, MethodDefinition core)
     {
         this.weaver = weaver;
         this.rt = rt;
@@ -66,9 +66,15 @@ internal sealed class MethodWeaver
 
     public void Weave()
     {
-        if (post.Any(UsesOld) && (method.IsStatic || isCtor))
+        if (post.Any(c => c.Sources.Any(x => x.Kind == SourceKind.Old)) && (method.IsStatic || isCtor))
         {
             weaver.WriteError($"DesignByContract: Old<T> cannot be used in postconditions of static methods or constructors ('{method.FullName}').");
+            return;
+        }
+
+        if (post.Any(c => c.Sources.Any(x => x.Kind == SourceKind.Result)) && (!ReturnsValue || (isTask && taskResultType == null)))
+        {
+            weaver.WriteError($"DesignByContract: a postcondition of '{method.FullName}' uses result, but the method returns no value.");
             return;
         }
 
@@ -104,33 +110,42 @@ internal sealed class MethodWeaver
             {
                 foreach (var contract in pre)
                 {
-                    EmitCheck(list, contract, LoadThis, p => LoadArgument(p), rt.PreconditionFailed);
+                    EmitCheck(list, contract, LoadThis, LoadPreSource, rt.PreconditionFailed);
                 }
             });
         }
 
         if (post.Count > 0)
         {
-            foreach (var name in post.SelectMany(c => c.Parameters).Select(p => p.Name).Distinct())
+            var sources = post.SelectMany(c => c.Sources).ToList();
+            foreach (var index in sources.Where(x => x.Kind == SourceKind.Argument).Select(x => x.Index).Distinct())
             {
-                var target = method.Parameters.FirstOrDefault(p => p.Name == name);
-                if (target != null && !target.ParameterType.IsByReference)
-                {
-                    var copy = AddVariable(target.ParameterType);
-                    copies[name] = copy;
-                    prologue.Add(Instruction.Create(OpCodes.Ldarg, target));
-                    prologue.Add(Instruction.Create(OpCodes.Stloc, copy));
-                }
+                var target = method.Parameters[index];
+                var copy = AddVariable(target.ParameterType);
+                copies[index] = copy;
+                prologue.Add(Instruction.Create(OpCodes.Ldarg, target));
+                prologue.Add(Instruction.Create(OpCodes.Stloc, copy));
             }
 
-            if (post.Any(UsesOld))
+            var oldTypes = sources.Where(x => x.Kind == SourceKind.Old)
+                .GroupBy(x => x.OldOf.FullName).Select(g => g.First().OldOf).ToList();
+            if (oldTypes.Count > 0)
             {
-                old = AddVariable(OldType);
+                // One shallow copy of the object, viewed as each type a postcondition asks for
+                // (this class, a base class, or an interface).
+                var clone = AddVariable(weaver.Types.ObjectReference);
                 prologue.Add(Instruction.Create(OpCodes.Ldarg_0));
                 prologue.Add(Instruction.Create(OpCodes.Call, rt.ObjectMemberwiseClone));
-                prologue.Add(Instruction.Create(OpCodes.Castclass, weaver.SelfType(type)));
-                prologue.Add(Instruction.Create(OpCodes.Newobj, rt.OldCtor.MakeHostGeneric(weaver.SelfType(type))));
-                prologue.Add(Instruction.Create(OpCodes.Stloc, old));
+                prologue.Add(Instruction.Create(OpCodes.Stloc, clone));
+                foreach (var oldOf in oldTypes)
+                {
+                    var variable = AddVariable(rt.Old.MakeGenericInstanceType(oldOf));
+                    olds[oldOf.FullName] = variable;
+                    prologue.Add(Instruction.Create(OpCodes.Ldloc, clone));
+                    prologue.Add(Instruction.Create(OpCodes.Castclass, oldOf));
+                    prologue.Add(Instruction.Create(OpCodes.Newobj, rt.OldCtor.MakeHostGeneric(oldOf)));
+                    prologue.Add(Instruction.Create(OpCodes.Stloc, variable));
+                }
             }
         }
 
@@ -240,18 +255,18 @@ internal sealed class MethodWeaver
     private void EmitAsyncContinuation(List<Instruction> epilogue)
     {
         var slots = new List<(VariableDefinition variable, TypeReference type)>();
-        var copySlots = new Dictionary<string, int>();
+        var copySlots = new Dictionary<int, int>();
         foreach (var pair in copies)
         {
             copySlots[pair.Key] = 2 + slots.Count;
             slots.Add((pair.Value, pair.Value.VariableType));
         }
 
-        var oldSlot = -1;
-        if (old != null)
+        var oldSlots = new Dictionary<string, int>();
+        foreach (var pair in olds)
         {
-            oldSlot = 2 + slots.Count;
-            slots.Add((old, old.VariableType));
+            oldSlots[pair.Key] = 2 + slots.Count;
+            slots.Add((pair.Value, pair.Value.VariableType));
         }
 
         var helper = new MethodDefinition($"<DbC>After_{method.Name}_{weaver.NextHelperId()}",
@@ -276,19 +291,21 @@ internal sealed class MethodWeaver
 
         IEnumerable<Instruction> HelperThis() => method.IsStatic ? Enumerable.Empty<Instruction>() : LoadSlot(0, selfType);
 
-        IEnumerable<Instruction> HelperSource(ParameterDefinition p)
+        IEnumerable<Instruction> HelperSource(Source source)
         {
-            if (IsOld(p.ParameterType))
+            switch (source.Kind)
             {
-                return LoadSlot(oldSlot, old.VariableType);
+                case SourceKind.Old:
+                    var oldIndex = oldSlots[source.OldOf.FullName];
+                    return LoadSlot(oldIndex, slots[oldIndex - 2].type);
+                case SourceKind.Argument:
+                    var index = copySlots[source.Index];
+                    return LoadSlot(index, slots[index - 2].type);
+                case SourceKind.Self:
+                    return LoadSlot(0, selfType);
+                default:
+                    return new[] { Instruction.Create(OpCodes.Ldarg, resultParam) };
             }
-
-            if (copySlots.TryGetValue(p.Name, out var index))
-            {
-                return LoadSlot(index, slots[index - 2].type);
-            }
-
-            return new[] { Instruction.Create(OpCodes.Ldarg, resultParam) };
         }
 
         var helperBody = new List<Instruction>();
@@ -376,13 +393,6 @@ internal sealed class MethodWeaver
 
     // ------------------------------------------------------------ helpers
 
-    private TypeReference OldType => rt.Old.MakeGenericInstanceType(weaver.SelfType(type));
-
-    private static bool IsOld(TypeReference t) =>
-        t is GenericInstanceType git && git.ElementType.FullName == "DesignByContract.Old`1";
-
-    private static bool UsesOld(MethodDefinition contract) => contract.Parameters.Any(p => IsOld(p.ParameterType));
-
     private VariableDefinition AddVariable(TypeReference variableType)
     {
         var variable = new VariableDefinition(variableType);
@@ -393,58 +403,53 @@ internal sealed class MethodWeaver
     private IEnumerable<Instruction> LoadThis() =>
         method.IsStatic ? Enumerable.Empty<Instruction>() : new[] { Instruction.Create(OpCodes.Ldarg_0) };
 
-    private IEnumerable<Instruction> LoadArgument(ParameterDefinition contractParameter)
+    private IEnumerable<Instruction> LoadPreSource(Source source)
     {
-        var target = method.Parameters.First(p => p.Name == contractParameter.Name);
-        return new[] { Instruction.Create(OpCodes.Ldarg, target) };
+        switch (source.Kind)
+        {
+            case SourceKind.Argument:
+                return new[] { Instruction.Create(OpCodes.Ldarg, method.Parameters[source.Index]) };
+            case SourceKind.Self:
+                return LoadThis();
+            default:
+                throw new InvalidOperationException("Preconditions cannot use result or Old<T>.");
+        }
     }
 
-    private IEnumerable<Instruction> LoadPostSource(ParameterDefinition contractParameter)
+    private IEnumerable<Instruction> LoadPostSource(Source source)
     {
-        if (IsOld(contractParameter.ParameterType))
+        switch (source.Kind)
         {
-            return new[] { Instruction.Create(OpCodes.Ldloc, old) };
+            case SourceKind.Argument:
+                return new[] { Instruction.Create(OpCodes.Ldloc, copies[source.Index]) };
+            case SourceKind.Old:
+                return new[] { Instruction.Create(OpCodes.Ldloc, olds[source.OldOf.FullName]) };
+            case SourceKind.Self:
+                return LoadThis();
+            default:
+                return new[] { Instruction.Create(OpCodes.Ldloc, result) };
         }
-
-        if (copies.TryGetValue(contractParameter.Name, out var copy))
-        {
-            return new[] { Instruction.Create(OpCodes.Ldloc, copy) };
-        }
-
-        return new[] { Instruction.Create(OpCodes.Ldloc, result) };
     }
 
-    /// <summary>if (!contract(args)) ContractRuntime.XFailed(member, name);</summary>
-    private void EmitCheck(List<Instruction> list, MethodDefinition contract,
-        Func<IEnumerable<Instruction>> loadThis, Func<ParameterDefinition, IEnumerable<Instruction>> loadParameter, MethodReference fail)
+    /// <summary>if (!contract(args)) ContractRuntime.XFailed(member, display);</summary>
+    private void EmitCheck(List<Instruction> list, ContractRef contract,
+        Func<IEnumerable<Instruction>> loadThis, Func<Source, IEnumerable<Instruction>> loadSource, MethodReference fail)
     {
-        foreach (var parameter in contract.Parameters)
-        {
-            var known = IsOld(parameter.ParameterType)
-                || method.Parameters.Any(p => p.Name == parameter.Name && !p.ParameterType.IsByReference)
-                || (parameter.Name == "result" && ReturnsValue && !(isTask && taskResultType == null));
-            if (!known)
-            {
-                weaver.WriteError($"DesignByContract: parameter '{parameter.Name}' of contract '{contract.Name}' does not match '{method.FullName}'.");
-                return;
-            }
-        }
-
         var next = Instruction.Create(OpCodes.Nop);
-        if (!contract.IsStatic)
+        if (contract.Callee.HasThis)
         {
             list.AddRange(loadThis());
         }
 
-        foreach (var parameter in contract.Parameters)
+        foreach (var source in contract.Sources)
         {
-            list.AddRange(loadParameter(parameter));
+            list.AddRange(loadSource(source));
         }
 
-        list.Add(Instruction.Create(contract.IsVirtual ? OpCodes.Callvirt : OpCodes.Call, weaver.SelfRef(type, contract)));
+        list.Add(Instruction.Create(contract.CallVirtual ? OpCodes.Callvirt : OpCodes.Call, contract.Callee));
         list.Add(Instruction.Create(OpCodes.Brtrue, next));
         list.Add(Instruction.Create(OpCodes.Ldstr, member));
-        list.Add(Instruction.Create(OpCodes.Ldstr, ModuleWeaver.DisplayName(contract)));
+        list.Add(Instruction.Create(OpCodes.Ldstr, contract.Display));
         list.Add(Instruction.Create(OpCodes.Call, fail));
         list.Add(next);
     }

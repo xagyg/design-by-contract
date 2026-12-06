@@ -70,7 +70,9 @@ namespace DesignByContract.Analyzers
             string Parameters,
             string OldPrologue,
             string LineDirective,
-            string Order);
+            string Order,
+            string Body,
+            string Modifier);
 
         private static ImmutableArray<Item> ForMethod(GeneratorAttributeSyntaxContext ctx, Kind kind, CancellationToken ct)
         {
@@ -80,6 +82,11 @@ namespace DesignByContract.Analyzers
             }
 
             var type = method.ContainingType;
+            if (type.TypeKind == TypeKind.Interface)
+            {
+                return ForInterfaceMethod(ctx, method, kind, ct);
+            }
+
             if (type.TypeKind != TypeKind.Class || !ContractSyntax.IsPartialChain(type))
             {
                 return ImmutableArray<Item>.Empty;
@@ -123,10 +130,179 @@ namespace DesignByContract.Analyzers
                 builder.Add(new Item(
                     TypeKey(type), Namespace(type), TypeOpen(type), Depth(type), kind,
                     method.MetadataName, text, isStatic, string.Join(", ", parameters), oldPrologue,
-                    LineDirective(attribute), Order(attribute)));
+                    LineDirective(attribute), Order(attribute), text, "private"));
             }
 
             return builder.ToImmutable();
+        }
+
+        /// <summary>
+        /// Interface contracts are compiled into public static methods of a generated helper class
+        /// (InterfaceName__DbcContracts), taking the instance as <c>__self</c>. References to the interface's
+        /// members are rewritten to go through <c>__self</c>. Every implementing class calls these.
+        /// </summary>
+        private static ImmutableArray<Item> ForInterfaceMethod(GeneratorAttributeSyntaxContext ctx, IMethodSymbol method, Kind kind, CancellationToken ct)
+        {
+            var iface = method.ContainingType;
+            if (method.IsStatic)
+            {
+                return ImmutableArray<Item>.Empty;
+            }
+
+            var self = iface.ToDisplayString(TypeFormat);
+            var members = new Dictionary<string, bool>();
+            foreach (var t in new[] { iface }.Concat(iface.AllInterfaces))
+            {
+                foreach (var m in t.GetMembers())
+                {
+                    if (m is IMethodSymbol { MethodKind: not MethodKind.Ordinary })
+                    {
+                        continue;
+                    }
+
+                    members[m.Name] = m.IsStatic;
+                }
+            }
+
+            var builder = ImmutableArray.CreateBuilder<Item>();
+            foreach (var attribute in ctx.Attributes)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (attribute.ConstructorArguments.Length != 1 || attribute.ConstructorArguments[0].Value is not string text
+                    || ContractSyntax.IsMethodReference(attribute, iface, text))
+                {
+                    continue;
+                }
+
+                var parameterNames = new HashSet<string>(method.Parameters.Select(p => p.Name));
+                var parameters = new List<string> { $"{self} __self" };
+                parameters.AddRange(method.Parameters
+                    .Where(p => p.RefKind == RefKind.None)
+                    .Select(p => $"{p.Type.ToDisplayString(TypeFormat)} {Escape(p.Name)}"));
+
+                var oldPrologue = "";
+                if (kind == Kind.Ensures)
+                {
+                    var identifiers = Identifiers(text);
+                    var resultType = ContractSyntax.ResultType(method, ctx.SemanticModel.Compilation);
+                    if (resultType is not null && identifiers.Contains("result") && !parameterNames.Contains("result"))
+                    {
+                        parameters.Add($"{resultType.ToDisplayString(TypeFormat)} result");
+                        parameterNames.Add("result");
+                    }
+
+                    if (identifiers.Contains("old") && !parameterNames.Contains("old"))
+                    {
+                        parameters.Add($"global::DesignByContract.Old<{self}> __old");
+                        oldPrologue = "var old = __old.Value;";
+                        parameterNames.Add("old");
+                    }
+                }
+
+                var body = new SelfRewriter(members, parameterNames, self)
+                    .Visit(SyntaxFactory.ParseExpression(text)).ToFullString();
+
+                builder.Add(new Item(
+                    HelperKey(iface), Namespace(iface), HelperOpen(iface), 1, kind,
+                    method.MetadataName, text, true, string.Join(", ", parameters), oldPrologue,
+                    LineOnlyDirective(attribute), Order(attribute), body, "public"));
+            }
+
+            return builder.ToImmutable();
+        }
+
+        /// <summary>Rewrites <c>Balance</c> to <c>__self.Balance</c> and <c>this</c> to <c>__self</c>.</summary>
+        private sealed class SelfRewriter : CSharpSyntaxRewriter
+        {
+            private readonly Dictionary<string, bool> members;
+            private readonly HashSet<string> locals;
+            private readonly string self;
+
+            public SelfRewriter(Dictionary<string, bool> members, HashSet<string> locals, string self)
+            {
+                this.members = members;
+                this.locals = locals;
+                this.self = self;
+            }
+
+            public override SyntaxNode? VisitThisExpression(ThisExpressionSyntax node) =>
+                SyntaxFactory.IdentifierName("__self").WithTriviaFrom(node);
+
+            public override SyntaxNode? VisitIdentifierName(IdentifierNameSyntax node)
+            {
+                var name = node.Identifier.ValueText;
+                var isMemberName = node.Parent switch
+                {
+                    MemberAccessExpressionSyntax access => access.Name == node,
+                    MemberBindingExpressionSyntax => true,
+                    NameColonSyntax or NameEqualsSyntax => true,
+                    QualifiedNameSyntax qualified => qualified.Right == node,
+                    _ => false,
+                };
+                if (isMemberName || locals.Contains(name) || !members.TryGetValue(name, out var isStatic))
+                {
+                    return node;
+                }
+
+                var receiver = isStatic ? self : "__self";
+                return SyntaxFactory.ParseExpression($"{receiver}.{name}").WithTriviaFrom(node);
+            }
+        }
+
+        private static string HelperName(INamedTypeSymbol iface)
+        {
+            var names = new List<string>();
+            for (var t = iface; t is not null; t = t.ContainingType)
+            {
+                names.Insert(0, t.Name);
+            }
+
+            return string.Join("_", names) + "__DbcContracts";
+        }
+
+        private static List<ITypeParameterSymbol> AllTypeParameters(INamedTypeSymbol type)
+        {
+            var result = new List<ITypeParameterSymbol>();
+            for (var t = type; t is not null; t = t.ContainingType)
+            {
+                result.InsertRange(0, t.TypeParameters);
+            }
+
+            return result;
+        }
+
+        private static string HelperKey(INamedTypeSymbol iface) => Namespace(iface) + "." + HelperName(iface);
+
+        private static string HelperOpen(INamedTypeSymbol iface)
+        {
+            var isPublic = true;
+            for (var t = iface; t is not null; t = t.ContainingType)
+            {
+                isPublic &= t.DeclaredAccessibility == Accessibility.Public;
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine("[global::System.ComponentModel.EditorBrowsable(global::System.ComponentModel.EditorBrowsableState.Never)]");
+            sb.Append(isPublic ? "public" : "internal").Append(" static class ").Append(HelperName(iface));
+            var typeParameters = AllTypeParameters(iface);
+            if (typeParameters.Count > 0)
+            {
+                sb.Append('<').Append(string.Join(", ", typeParameters.Select(p => Escape(p.Name)))).Append('>');
+            }
+
+            sb.AppendLine().AppendLine("{");
+            return sb.ToString();
+        }
+
+        private static string LineOnlyDirective(AttributeData attribute)
+        {
+            var span = ContractSyntax.ArgumentExpression(attribute)?.GetLocation().GetLineSpan();
+            if (span is not { IsValid: true } s || string.IsNullOrEmpty(s.Path))
+            {
+                return "";
+            }
+
+            return $"#line {s.StartLinePosition.Line + 1} \"{s.Path.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"";
         }
 
         private static ImmutableArray<Item> ForType(GeneratorAttributeSyntaxContext ctx, CancellationToken ct)
@@ -143,7 +319,7 @@ namespace DesignByContract.Analyzers
                 if (attribute.ConstructorArguments.Length == 1 && attribute.ConstructorArguments[0].Value is string text)
                 {
                     builder.Add(new Item(TypeKey(type), Namespace(type), TypeOpen(type), Depth(type), Kind.Invariant,
-                        "Invariant", text, false, "", "", LineDirective(attribute), Order(attribute)));
+                        "Invariant", text, false, "", "", LineDirective(attribute), Order(attribute), text, "private"));
                 }
             }
 
@@ -181,7 +357,7 @@ namespace DesignByContract.Analyzers
 
                 sb.AppendLine($"    [global::DesignByContract.GeneratedContract(global::DesignByContract.ContractKind.{kind}, {SymbolDisplay.FormatLiteral(item.TargetName, true)}, {literal})]");
                 sb.AppendLine("    [global::System.Diagnostics.DebuggerNonUserCode]");
-                sb.AppendLine($"    private {(item.IsStatic ? "static " : "")}bool __Dbc_{item.Kind}_{Identifier(item.TargetName)}_{index++}({item.Parameters})");
+                sb.AppendLine($"    {item.Modifier} {(item.IsStatic ? "static " : "")}bool __Dbc_{item.Kind}_{Identifier(item.TargetName)}_{index++}({item.Parameters})");
                 sb.AppendLine("    {");
                 if (item.OldPrologue.Length > 0)
                 {
@@ -193,7 +369,7 @@ namespace DesignByContract.Analyzers
                     sb.AppendLine(item.LineDirective);
                 }
 
-                sb.Append(ReturnPrefix).Append(item.Expression).AppendLine(");");
+                sb.Append(ReturnPrefix).Append(item.Body).AppendLine(");");
                 if (item.LineDirective.Length > 0)
                 {
                     sb.AppendLine("#line default");

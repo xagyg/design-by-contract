@@ -69,9 +69,20 @@ namespace DesignByContract.Analyzers
             "Expression contract \"{0}\" cannot be used on generic method '{1}'; use nameof with a contract method instead",
             Category, DiagnosticSeverity.Error, true);
 
+        public static readonly DiagnosticDescriptor AddedPrecondition = new(
+            "DBC012", "Overrides and implementations cannot add preconditions",
+            "Precondition \"{0}\" on '{1}' strengthens the contract of '{2}'; callers using the base type or interface cannot know about it. Put it on '{2}' or remove it.",
+            Category, DiagnosticSeverity.Error, true);
+
+        public static readonly DiagnosticDescriptor AddedPreconditionNoBase = new(
+            "DBC013", "Precondition added to an inherited member",
+            "Precondition \"{0}\" on '{1}' is not part of the contract of '{2}', which '{1}' overrides or implements; callers using '{2}' cannot know about it",
+            Category, DiagnosticSeverity.Warning, true);
+
         public override ImmutableArray<DiagnosticDescriptor> SupportedDiagnostics =>
             ImmutableArray.Create(MethodNotFound, MustReturnBool, ParameterMismatch, BadInvariant,
-                MustBeStatic, UseNameof, Ambiguous, BadOld, NoBody, NeedsPartial, GenericExpression);
+                MustBeStatic, UseNameof, Ambiguous, BadOld, NoBody, NeedsPartial, GenericExpression,
+                AddedPrecondition, AddedPreconditionNoBase);
 
         public override void Initialize(AnalysisContext context)
         {
@@ -120,6 +131,7 @@ namespace DesignByContract.Analyzers
         private static void AnalyzeMethod(SymbolAnalysisContext context, KnownTypes types)
         {
             var method = (IMethodSymbol)context.Symbol;
+            CheckAddedPreconditions(context, method, types);
             foreach (var attribute in method.GetAttributes())
             {
                 var attributeClass = attribute.AttributeClass;
@@ -134,6 +146,60 @@ namespace DesignByContract.Analyzers
                 else if (SymbolEqualityComparer.Default.Equals(attributeClass, types.Ensures))
                 {
                     CheckContract(context, method, attribute, isPostcondition: true, types);
+                }
+            }
+        }
+
+        /// <summary>
+        /// An override or interface implementation inherits the contracts of the member it overrides or
+        /// implements. It may add postconditions (they are combined with AND), but not preconditions:
+        /// callers that only know the base type or interface could not know to satisfy them.
+        /// </summary>
+        private static void CheckAddedPreconditions(SymbolAnalysisContext context, IMethodSymbol method, KnownTypes types)
+        {
+            var requires = method.GetAttributes()
+                .Where(a => SymbolEqualityComparer.Default.Equals(a.AttributeClass, types.Requires)).ToList();
+            if (requires.Count == 0 || method.ContainingType.TypeKind != TypeKind.Class)
+            {
+                return;
+            }
+
+            var inherited = InheritedFrom(method).ToList();
+            if (inherited.Count == 0)
+            {
+                return;
+            }
+
+            var withContracts = inherited.FirstOrDefault(m => m.GetAttributes().Any(a =>
+                SymbolEqualityComparer.Default.Equals(a.AttributeClass, types.Requires)
+                || SymbolEqualityComparer.Default.Equals(a.AttributeClass, types.Ensures)));
+            foreach (var attribute in requires)
+            {
+                var location = AttributeLocation(attribute, method, argument: false);
+                var name = attribute.ConstructorArguments.FirstOrDefault().Value as string ?? "";
+                context.ReportDiagnostic(withContracts is not null
+                    ? Diagnostic.Create(AddedPrecondition, location, name, method.Name, withContracts.ContainingType.Name + "." + withContracts.Name)
+                    : Diagnostic.Create(AddedPreconditionNoBase, location, name, method.Name, inherited[0].ContainingType.Name + "." + inherited[0].Name));
+            }
+        }
+
+        /// <summary>The members this method overrides (all the way up) or implements.</summary>
+        internal static IEnumerable<IMethodSymbol> InheritedFrom(IMethodSymbol method)
+        {
+            for (var m = method.OverriddenMethod; m is not null; m = m.OverriddenMethod)
+            {
+                yield return m;
+            }
+
+            var type = method.ContainingType;
+            foreach (var iface in type.AllInterfaces)
+            {
+                foreach (var member in iface.GetMembers().OfType<IMethodSymbol>())
+                {
+                    if (SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(member), method))
+                    {
+                        yield return member;
+                    }
                 }
             }
         }
@@ -192,15 +258,15 @@ namespace DesignByContract.Analyzers
         {
             var location = AttributeLocation(attribute, target);
 
-            if (target.IsAbstract || target.ContainingType.TypeKind == TypeKind.Interface)
+            if (target.ContainingType.TypeKind == TypeKind.Struct)
             {
-                context.ReportDiagnostic(Diagnostic.Create(NoBody, location, target.Name, "abstract and interface members have no body to check"));
+                context.ReportDiagnostic(Diagnostic.Create(NoBody, location, target.Name, "contracts are supported on classes and interfaces only"));
                 return;
             }
 
-            if (target.ContainingType.TypeKind == TypeKind.Struct)
+            if (target.ContainingType.TypeKind == TypeKind.Interface && target.IsStatic)
             {
-                context.ReportDiagnostic(Diagnostic.Create(NoBody, location, target.Name, "contracts are supported on classes only"));
+                context.ReportDiagnostic(Diagnostic.Create(NoBody, location, target.Name, "static interface members have no implementation to check"));
                 return;
             }
 
@@ -217,7 +283,7 @@ namespace DesignByContract.Analyzers
                 {
                     context.ReportDiagnostic(Diagnostic.Create(GenericExpression, location, name, target.Name));
                 }
-                else if (!ContractSyntax.IsPartialChain(type))
+                else if (type.TypeKind != TypeKind.Interface && !ContractSyntax.IsPartialChain(type))
                 {
                     context.ReportDiagnostic(Diagnostic.Create(NeedsPartial, location, name, type.Name));
                 }
