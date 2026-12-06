@@ -91,4 +91,41 @@ public class GeneratorTests
         Assert.Empty(errors);
         Assert.Equal("", generated);
     }
+
+    [Fact]
+    public void Interface_expressions_go_to_a_helper_class_through_self()
+    {
+        var (_, errors, generated) = Run("""
+            namespace Bank
+            {
+                public interface IAccount
+                {
+                    decimal Balance { get; }
+                    [Requires("amount > 0 && this != null")]
+                    [Ensures("Balance == old.Balance + amount")]
+                    void Deposit(decimal amount);
+                }
+            }
+            """);
+        Assert.Empty(errors);
+        Assert.Contains("public static class IAccount__DbcContracts", generated);
+        Assert.Contains("(global::Bank.IAccount __self, decimal amount)", generated);
+        Assert.Contains("return (amount > 0 && __self != null);", generated);
+        Assert.Contains("return (__self.Balance == old.Balance + amount);", generated);
+    }
+
+    [Fact]
+    public void Error_in_interface_expression_is_reported_on_the_attribute_line()
+    {
+        var (_, errors, _) = Run("""
+            public interface IAccount
+            {
+                [Requires("amount > Nope")]
+                void Deposit(decimal amount);
+            }
+            """);
+        var error = Assert.Single(errors);
+        Assert.Equal("CS0103", error.Id);
+        Assert.Equal(3, error.Location.GetMappedLineSpan().StartLinePosition.Line);
+    }
 }

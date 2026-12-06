@@ -16,6 +16,7 @@ public sealed class ModuleWeaver : BaseModuleWeaver
 
     private ContractLevel level;
     private RuntimeRefs rt;
+    private ContractResolver resolver;
     private readonly Dictionary<TypeDefinition, MethodDefinition> invariantCores = new Dictionary<TypeDefinition, MethodDefinition>();
     private readonly HashSet<TypeDefinition> visited = new HashSet<TypeDefinition>();
     private int helperCounter;
@@ -46,6 +47,7 @@ public sealed class ModuleWeaver : BaseModuleWeaver
         }
 
         rt = new RuntimeRefs(this);
+        resolver = new ContractResolver(this);
         var woven = 0;
         foreach (var type in ModuleDefinition.GetTypes().ToList())
         {
@@ -84,7 +86,12 @@ public sealed class ModuleWeaver : BaseModuleWeaver
     private int ProcessType(TypeDefinition type)
     {
         var hasContracts = type.Methods.Any(m => HasAttr(m, "RequiresAttribute") || HasAttr(m, "EnsuresAttribute") || HasAttr(m, "InvariantAttribute"));
-        if (type.IsInterface || type.IsValueType)
+        if (type.IsInterface)
+        {
+            return 0;
+        }
+
+        if (type.IsValueType)
         {
             if (hasContracts)
             {
@@ -95,6 +102,7 @@ public sealed class ModuleWeaver : BaseModuleWeaver
         }
 
         var core = level == ContractLevel.All ? EnsureInvariantCore(type) : null;
+        resolver.WidenForOverrides(type);
 
         var contractNames = new HashSet<string>(type.Methods
             .SelectMany(m => m.CustomAttributes)
@@ -110,9 +118,15 @@ public sealed class ModuleWeaver : BaseModuleWeaver
                 continue;
             }
 
-            var pre = level >= ContractLevel.Preconditions ? Contracts(method, "RequiresAttribute") : new List<MethodDefinition>();
-            var post = level >= ContractLevel.PreAndPost ? Contracts(method, "EnsuresAttribute") : new List<MethodDefinition>();
-            if (pre == null || post == null)
+            if (!method.HasBody)
+            {
+                continue; // abstract: its contracts are checked in every override
+            }
+
+            var pre = new List<ContractRef>();
+            var post = new List<ContractRef>();
+            if ((level >= ContractLevel.Preconditions && !resolver.Resolve(type, method, "RequiresAttribute", pre))
+                || (level >= ContractLevel.PreAndPost && !resolver.Resolve(type, method, "EnsuresAttribute", post)))
             {
                 continue;
             }
@@ -120,12 +134,6 @@ public sealed class ModuleWeaver : BaseModuleWeaver
             var invariant = core != null && ChecksInvariant(method, contractNames);
             if (pre.Count == 0 && post.Count == 0 && !invariant)
             {
-                continue;
-            }
-
-            if (!method.HasBody)
-            {
-                WriteError($"DesignByContract: '{method.FullName}' has contracts but no body.");
                 continue;
             }
 
@@ -253,63 +261,6 @@ public sealed class ModuleWeaver : BaseModuleWeaver
         }
 
         return true;
-    }
-
-    /// <summary>Resolves the contract methods named by the attributes, or null after reporting an error.</summary>
-    private List<MethodDefinition> Contracts(MethodDefinition method, string attributeName)
-    {
-        var result = new List<MethodDefinition>();
-        foreach (var attribute in method.CustomAttributes.Where(a => IsAttr(a, attributeName)))
-        {
-            var name = attribute.ConstructorArguments[0].Value as string;
-            var candidates = method.DeclaringType.Methods.Where(m => m.Name == name && !m.IsConstructor).ToList();
-            if (candidates.Count == 0)
-            {
-                // Not a method name, so an expression: find the method the source generator made from it.
-                var kind = attributeName == "RequiresAttribute" ? 0 : 1;
-                candidates = method.DeclaringType.Methods.Where(m => IsGeneratedFor(m, kind, name, method)).ToList();
-                if (candidates.Count != 1)
-                {
-                    WriteError($"DesignByContract: no compiled method found for expression contract \"{name}\" on '{method.FullName}'. " +
-                        "Is the class partial, and is the DesignByContract analyzer enabled?");
-                    return null;
-                }
-            }
-
-            if (candidates.Count != 1 || candidates[0].HasGenericParameters || candidates[0].ReturnType.MetadataType != MetadataType.Boolean)
-            {
-                WriteError($"DesignByContract: contract '{name}' on '{method.FullName}' must name exactly one non-generic method returning bool on the same type.");
-                return null;
-            }
-
-            result.Add(candidates[0]);
-        }
-
-        return result;
-    }
-
-    /// <summary>
-    /// True when <paramref name="candidate"/> was generated from <paramref name="expression"/> for
-    /// <paramref name="target"/>: same kind and text, and its parameters are exactly the target's
-    /// by-value parameters, plus optionally result and Old&lt;T&gt;.
-    /// </summary>
-    private static bool IsGeneratedFor(MethodDefinition candidate, int kind, string expression, MethodDefinition target)
-    {
-        var marker = candidate.CustomAttributes.FirstOrDefault(a => IsAttr(a, "GeneratedContractAttribute"));
-        if (marker == null || Convert.ToInt32(marker.ConstructorArguments[0].Value) != kind
-            || (string)marker.ConstructorArguments[1].Value != target.Name
-            || (string)marker.ConstructorArguments[2].Value != expression)
-        {
-            return false;
-        }
-
-        var expected = target.Parameters.Where(p => !p.ParameterType.IsByReference)
-            .Select(p => p.Name + ":" + p.ParameterType.FullName).OrderBy(x => x, StringComparer.Ordinal);
-        var actual = candidate.Parameters
-            .Where(p => !(p.ParameterType is GenericInstanceType git && git.ElementType.FullName == Ns + ".Old`1"))
-            .Where(p => p.Name != "result" || target.Parameters.Any(t => t.Name == "result"))
-            .Select(p => p.Name + ":" + p.ParameterType.FullName).OrderBy(x => x, StringComparer.Ordinal);
-        return expected.SequenceEqual(actual);
     }
 
     /// <summary>The name shown in violation messages: the expression for generated contracts.</summary>

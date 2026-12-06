@@ -30,7 +30,7 @@ That one package contains everything:
 | Part | Where it runs |
 |---|---|
 | `[Requires]`, `[Ensures]`, `[Invariant]`, `[SkipInvariant]`, `Old<T>`, the exceptions and a small runtime | Your app, at run time |
-| Roslyn analyzer (DBC001 to DBC009) | The compiler |
+| Roslyn analyzer and source generator (DBC001 to DBC013) | The compiler |
 | Fody weaver | Your build only. Projects that reference your library get the runtime, but are not woven themselves. |
 
 Fody creates `FodyWeavers.xml` on the first build; it should contain `<DesignByContract />`.
@@ -112,6 +112,49 @@ Use these for longer logic, for contracts you want to reuse or call yourself, or
 values; a mutable collection is shared with the live object. Keep a count or an immutable value if
 a postcondition needs the old state of a collection (see `LineCount` above).
 
+## Interfaces, abstract and virtual members
+
+Contracts are inherited. Put them where the API is defined and every implementation is checked:
+
+```csharp
+public interface IAccount
+{
+    decimal Balance { get; }
+
+    [Requires("amount > 0")]
+    [Ensures("Balance == old.Balance + amount")]
+    void Deposit(decimal amount);
+
+    [Requires(nameof(CanWithdraw))]
+    void Withdraw(decimal amount);
+
+    bool CanWithdraw(decimal amount);
+}
+
+public class Account : IAccount   // no attributes needed here
+{
+    public decimal Balance { get; private set; }
+    public void Deposit(decimal value) => Balance += value;   // renamed parameter is fine
+    ...
+}
+```
+
+* **Interfaces:** `[Requires]`/`[Ensures]` on an interface method are checked in every class that
+  implements it, implicitly or explicitly, in any assembly. The interface does not need to be partial.
+  Expressions may use the method's parameters, the interface's own members, `old` and `result`.
+  A named contract must be a member of the interface.
+* **Abstract and virtual methods:** an override is checked against the contracts of every method it
+  overrides, all the way up, plus those of any interface method they implement.
+* **Adding contracts in an override or implementation:** extra `[Ensures]` are allowed and are combined
+  with the inherited ones (all must hold). Extra `[Requires]` are not: callers that only know the base type
+  or interface could not satisfy them. That is error DBC012 when the base or interface member has
+  contracts, and warning DBC013 when it has none (for example a framework interface).
+* Parameters are matched by position, so an implementation may rename them.
+* `old` in an inherited postcondition is the snapshot seen as the type that declared the contract.
+
+To let overrides in other assemblies call them, the weaver makes the contract methods of virtual and
+abstract members `protected internal` (private ones are otherwise unchanged).
+
 ## Invariants: where they are checked
 
 You never call an `[Invariant]` method. The weaver checks every invariant of the class, plus those of
@@ -177,13 +220,19 @@ Do not catch these to drive program logic.
 | DBC006 | Warning: use `nameof(...)` instead of a string |
 | DBC007 | Contract method is overloaded or generic |
 | DBC008 | Bad `Old<T>`: wrong `T`, used twice, in a precondition, or on a static method/constructor |
-| DBC009 | Contracts on abstract/interface members or structs |
+| DBC009 | Contracts on structs or static interface members |
 | DBC010 | Expression contract on a class that is not `partial` (the class and any class containing it) |
 | DBC011 | Expression contract on a generic method (use a named contract method) |
+| DBC012 | An override or implementation adds a precondition to a member that has contracts |
+| DBC013 | Warning: an override or implementation adds a precondition to a member without contracts |
 
 ## Limitations (v1)
 
-* Classes only (no structs or interfaces). Contracts are not inherited by overrides.
+* Contracts are checked in classes only. Structs that implement a contracted interface are not checked,
+  and neither are default interface method bodies.
+* Inherited contracts come only from base classes and interfaces in assemblies built with this package.
+* A class that gets an interface method's implementation from its base class (the base does not
+  implement the interface itself) is not checked for that interface's contracts.
 * Expression contracts need the .NET 8 SDK or Visual Studio 17.8 or later (Roslyn 4.8 source generators).
 * Postconditions/invariants on *generic* async methods are rejected by the weaver.
 * `ref`/`out` parameters cannot be used in contracts.
