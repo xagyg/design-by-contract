@@ -109,8 +109,8 @@ Use these for longer logic, for contracts you want to reuse or call yourself, or
 * Contract methods must return `bool`, be non-generic and not overloaded. Any visibility works; keep them private.
 
 **`Old<T>` is a shallow copy** (`MemberwiseClone`). Value-type fields, strings and records keep their old
-values; a mutable collection is shared with the live object. Keep a count or an immutable value if
-a postcondition needs the old state of a collection (see `LineCount` above).
+values; a mutable collection is shared with the live object. Keep a count or an immutable value if 
+a postcondition needs to compare the collection's state before and after the method call.
 
 ## Interfaces, abstract and virtual members
 
