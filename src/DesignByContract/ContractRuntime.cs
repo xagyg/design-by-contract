@@ -11,6 +11,12 @@ namespace DesignByContract
     [EditorBrowsable(EditorBrowsableState.Never)]
     public static class ContractRuntime
     {
+        /// <summary>
+        /// The runtime contract level as an int, read by every woven check. Set it through
+        /// <see cref="ContractSettings.Level"/>.
+        /// </summary>
+        public static int CurrentLevel = (int)ContractSettings.FromEnvironment();
+
         [ThreadStatic] private static int checkDepth;
         [ThreadStatic] private static List<object>? activeObjects;
 
@@ -69,14 +75,30 @@ namespace DesignByContract
             }
         }
 
-        public static void PreconditionFailed(string member, string contract) =>
-            throw new PreconditionViolationException(member, contract);
+        public static void PreconditionFailed(string member, string contract)
+        {
+            var (type, method, display) = Split(member);
+            throw new PreconditionViolationException(type, method, display, contract);
+        }
 
-        public static void PostconditionFailed(string member, string contract) =>
-            throw new PostconditionViolationException(member, contract);
+        public static void PostconditionFailed(string member, string contract)
+        {
+            var (type, method, display) = Split(member);
+            throw new PostconditionViolationException(type, method, display, contract);
+        }
 
-        public static void InvariantFailed(string member, string contract) =>
-            throw new InvariantViolationException(member, contract);
+        public static void InvariantFailed(string member, string contract)
+        {
+            var (type, method, display) = Split(member);
+            throw new InvariantViolationException(type, method, display, contract);
+        }
+
+        /// <summary>Woven code passes "FullTypeName|MethodName|Display".</summary>
+        private static (string type, string method, string display) Split(string member)
+        {
+            var parts = member.Split(new[] { '|' }, 3);
+            return parts.Length == 3 ? (parts[0], parts[1], parts[2]) : ("", "", member);
+        }
 
         /// <summary>Runs <paramref name="check"/> after <paramref name="task"/> completes successfully.</summary>
         public static async Task WhenCompleted(Task task, object[] state, Action<object[]> check)
