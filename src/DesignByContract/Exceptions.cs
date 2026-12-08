@@ -16,10 +16,12 @@ namespace DesignByContract
     /// </summary>
     public class ContractViolationException : Exception
     {
-        public ContractViolationException(ContractKind kind, string member, string contract)
+        public ContractViolationException(ContractKind kind, string typeName, string methodName, string member, string contract)
             : base($"{Describe(kind)} '{contract}' failed in {member}. {Blame(kind)}")
         {
             Kind = kind;
+            TypeName = typeName;
+            MethodName = methodName;
             Member = member;
             Contract = contract;
         }
@@ -27,10 +29,19 @@ namespace DesignByContract
         /// <summary>Which kind of contract failed.</summary>
         public ContractKind Kind { get; }
 
-        /// <summary>The method, constructor or type whose contract failed.</summary>
+        /// <summary>The full name of the class whose method was running, e.g. <c>Billing.BankAccount</c>.</summary>
+        public string TypeName { get; }
+
+        /// <summary>The method's name, e.g. <c>Deposit</c> (<c>.ctor</c> for constructors).</summary>
+        public string MethodName { get; }
+
+        /// <summary>
+        /// A readable description of where it failed, e.g. <c>BankAccount.Deposit(Decimal)</c>, with
+        /// " on entry", " on exit" or " after completion" for invariants.
+        /// </summary>
         public string Member { get; }
 
-        /// <summary>The name of the contract method that returned false.</summary>
+        /// <summary>The contract that was false: the expression as written, or the contract method's name.</summary>
         public string Contract { get; }
 
         private static string Describe(ContractKind kind) => kind switch
@@ -50,21 +61,21 @@ namespace DesignByContract
     /// <summary>Thrown when a <see cref="RequiresAttribute"/> contract fails.</summary>
     public sealed class PreconditionViolationException : ContractViolationException
     {
-        public PreconditionViolationException(string member, string contract)
-            : base(ContractKind.Precondition, member, contract) { }
+        public PreconditionViolationException(string typeName, string methodName, string member, string contract)
+            : base(ContractKind.Precondition, typeName, methodName, member, contract) { }
     }
 
     /// <summary>Thrown when an <see cref="EnsuresAttribute"/> contract fails.</summary>
     public sealed class PostconditionViolationException : ContractViolationException
     {
-        public PostconditionViolationException(string member, string contract)
-            : base(ContractKind.Postcondition, member, contract) { }
+        public PostconditionViolationException(string typeName, string methodName, string member, string contract)
+            : base(ContractKind.Postcondition, typeName, methodName, member, contract) { }
     }
 
     /// <summary>Thrown when an <see cref="InvariantAttribute"/> contract fails.</summary>
     public sealed class InvariantViolationException : ContractViolationException
     {
-        public InvariantViolationException(string member, string contract)
-            : base(ContractKind.Invariant, member, contract) { }
+        public InvariantViolationException(string typeName, string methodName, string member, string contract)
+            : base(ContractKind.Invariant, typeName, methodName, member, contract) { }
     }
 }

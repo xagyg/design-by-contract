@@ -12,6 +12,7 @@ internal sealed class RuntimeRefs
         MethodReference Get(string name) => module.ImportReference(runtime.Methods.Single(m => m.Name == name));
 
         BeginCheck = Get("BeginCheck");
+        CurrentLevel = module.ImportReference(runtime.Fields.Single(f => f.Name == "CurrentLevel"));
         EndCheck = Get("EndCheck");
         EnterObject = Get("EnterObject");
         ExitObject = Get("ExitObject");
@@ -37,6 +38,7 @@ internal sealed class RuntimeRefs
     }
 
     public MethodReference BeginCheck { get; }
+    public FieldReference CurrentLevel { get; }
     public MethodReference EndCheck { get; }
     public MethodReference EnterObject { get; }
     public MethodReference ExitObject { get; }

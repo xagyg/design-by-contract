@@ -10,6 +10,8 @@ returns errors. There is one kind of contract and one switch to decide how much 
 
 ## Install
 
+Building it yourself? See [Build from source](#build-from-source).
+
 Until the package is on nuget.org, add the folder that holds the `.nupkg` (the repository's
 `artifacts` folder after a build) as a package source, once per machine, then reference it:
 
@@ -21,7 +23,7 @@ Projects inside this repository need no setup: its `nuget.config` already points
 
 ```xml
 <ItemGroup>
-  <PackageReference Include="DesignByContract" Version="1.0.0" />
+  <PackageReference Include="DesignByContract" Version="1.1.0" />
 </ItemGroup>
 ```
 
@@ -172,6 +174,12 @@ While a contract is being evaluated, no other contracts are checked (so an invar
 
 ## Choose the check level
 
+There are two switches. The build-time level decides which checks are woven into an assembly at all.
+The runtime level can turn woven checks off, or back on, while the program runs. The checks that
+run are the lower of the two.
+
+### At build time
+
 One MSBuild property per project, as in Eiffel:
 
 ```xml
@@ -191,6 +199,29 @@ One MSBuild property per project, as in Eiffel:
 Unchecked contracts are not in the IL at all. The level is also exposed as a compilation symbol
 (`DBC_LEVEL_ALL`, `DBC_LEVEL_PRECONDITIONS`, ...).
 
+### At run time
+
+`ContractSettings.Level` uses the same four values and applies to every assembly in the process. It
+defaults to `All`, so out of the box each assembly runs exactly what it was built with. It can lower
+the level but never raise it above the build level: checks that weren't woven can't be turned on.
+
+```csharp
+// In code, at any time; takes effect for the next check.
+ContractSettings.Level = ContractLevel.Preconditions;
+
+// From appsettings.json ("DesignByContract": { "Level": "Preconditions" }) or any other source,
+// without a dependency on Microsoft.Extensions.Configuration:
+ContractSettings.Configure(key => builder.Configuration[key]);
+```
+
+Or set the environment variable `DBC_CONTRACT_LEVEL` (`None`, `Preconditions`, `PreAndPost`, `All`)
+before the process starts. An unrecognised value there is ignored; an unrecognised value passed to
+`Configure` throws `FormatException`.
+
+Each woven check first reads one static field, so a check that is off costs almost nothing. Whether a
+method's postconditions run is decided on entry: when they are off, the parameters and the `Old`
+snapshot are not captured either.
+
 ## Async methods
 
 For methods returning `Task` or `Task<T>`, preconditions and the entry invariant run synchronously,
@@ -200,10 +231,18 @@ successfully, and a violation faults the returned task.
 ## Violations
 
 `PreconditionViolationException`, `PostconditionViolationException` and `InvariantViolationException`
-derive from `ContractViolationException`, which has `Kind`, `Member` and `Contract`:
+derive from `ContractViolationException`. Exceptions are the only way violations are reported. Each one has:
+
+| Property | Example |
+|---|---|
+| `Kind` | `ContractKind.Precondition` |
+| `TypeName` | `Billing.BankAccount` |
+| `MethodName` | `Deposit` (`.ctor` for constructors) |
+| `Member` | `BankAccount.Deposit(Decimal)`, plus ` on entry` / ` on exit` / ` after completion` for invariants |
+| `Contract` | `amount > 0` (the expression), or the contract method's name |
 
 ```
-Precondition 'AmountPositive' failed in Invoice.AddLine(String, Decimal). The caller has a bug.
+Precondition 'amount > 0' failed in BankAccount.Deposit(Decimal). The caller has a bug.
 ```
 
 Do not catch these to drive program logic.

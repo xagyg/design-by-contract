@@ -33,6 +33,7 @@ internal sealed class MethodWeaver
     private readonly Dictionary<string, VariableDefinition> olds = new Dictionary<string, VariableDefinition>();
     private VariableDefinition outer;
     private VariableDefinition result;
+    private VariableDefinition postOn;
 
     public MethodWeaver(ModuleWeaver weaver, RuntimeRefs rt, TypeDefinition type, MethodDefinition method,
         List<ContractRef> pre, List<ContractRef> post, MethodDefinition core)
@@ -59,7 +60,8 @@ internal sealed class MethodWeaver
         }
 
         var parameters = string.Join(", ", method.Parameters.Select(p => p.ParameterType.Name));
-        member = $"{type.Name}.{(isCtor ? "ctor" : method.Name)}({parameters})";
+        // "FullTypeName|MethodName|Display": the runtime splits it into the exception's properties.
+        member = $"{type.FullName}|{method.Name}|{type.Name}.{(isCtor ? "ctor" : method.Name)}({parameters})";
     }
 
     private bool ReturnsValue => method.ReturnType.MetadataType != MetadataType.Void;
@@ -106,6 +108,8 @@ internal sealed class MethodWeaver
 
         if (pre.Count > 0)
         {
+            var skipPre = Instruction.Create(OpCodes.Nop);
+            EmitLevelGate(prologue, 1, skipPre);
             Guarded(prologue, handlers, list =>
             {
                 foreach (var contract in pre)
@@ -113,10 +117,23 @@ internal sealed class MethodWeaver
                     EmitCheck(list, contract, LoadThis, LoadPreSource, rt.PreconditionFailed);
                 }
             });
+            prologue.Add(skipPre);
         }
 
+        Instruction skipCapture = null;
         if (post.Count > 0)
         {
+            // Decide once, on entry, whether postconditions run; if not, skip the captures too.
+            postOn = AddVariable(weaver.Types.BooleanReference);
+            prologue.Add(Instruction.Create(OpCodes.Ldsfld, rt.CurrentLevel));
+            prologue.Add(Instruction.Create(OpCodes.Ldc_I4_2));
+            prologue.Add(Instruction.Create(OpCodes.Clt));
+            prologue.Add(Instruction.Create(OpCodes.Ldc_I4_0));
+            prologue.Add(Instruction.Create(OpCodes.Ceq));
+            prologue.Add(Instruction.Create(OpCodes.Stloc, postOn));
+            skipCapture = Instruction.Create(OpCodes.Nop);
+            prologue.Add(Instruction.Create(OpCodes.Ldloc, postOn));
+            prologue.Add(Instruction.Create(OpCodes.Brfalse, skipCapture));
             var sources = post.SelectMany(c => c.Sources).ToList();
             foreach (var index in sources.Where(x => x.Kind == SourceKind.Argument).Select(x => x.Index).Distinct())
             {
@@ -147,6 +164,8 @@ internal sealed class MethodWeaver
                     prologue.Add(Instruction.Create(OpCodes.Stloc, variable));
                 }
             }
+
+            prologue.Add(skipCapture);
         }
 
         // Redirect every return to the epilogue.
@@ -205,6 +224,9 @@ internal sealed class MethodWeaver
         {
             if (post.Count > 0)
             {
+                var skipPost = Instruction.Create(OpCodes.Nop);
+                epilogue.Add(Instruction.Create(OpCodes.Ldloc, postOn));
+                epilogue.Add(Instruction.Create(OpCodes.Brfalse, skipPost));
                 Guarded(epilogue, handlers, list =>
                 {
                     foreach (var contract in post)
@@ -212,6 +234,7 @@ internal sealed class MethodWeaver
                         EmitCheck(list, contract, LoadThis, LoadPostSource, rt.PostconditionFailed);
                     }
                 });
+                epilogue.Add(skipPost);
             }
 
             if (core != null)
@@ -258,14 +281,14 @@ internal sealed class MethodWeaver
         var copySlots = new Dictionary<int, int>();
         foreach (var pair in copies)
         {
-            copySlots[pair.Key] = 2 + slots.Count;
+            copySlots[pair.Key] = 3 + slots.Count;
             slots.Add((pair.Value, pair.Value.VariableType));
         }
 
         var oldSlots = new Dictionary<string, int>();
         foreach (var pair in olds)
         {
-            oldSlots[pair.Key] = 2 + slots.Count;
+            oldSlots[pair.Key] = 3 + slots.Count;
             slots.Add((pair.Value, pair.Value.VariableType));
         }
 
@@ -297,10 +320,10 @@ internal sealed class MethodWeaver
             {
                 case SourceKind.Old:
                     var oldIndex = oldSlots[source.OldOf.FullName];
-                    return LoadSlot(oldIndex, slots[oldIndex - 2].type);
+                    return LoadSlot(oldIndex, slots[oldIndex - 3].type);
                 case SourceKind.Argument:
                     var index = copySlots[source.Index];
-                    return LoadSlot(index, slots[index - 2].type);
+                    return LoadSlot(index, slots[index - 3].type);
                 case SourceKind.Self:
                     return LoadSlot(0, selfType);
                 default:
@@ -312,6 +335,9 @@ internal sealed class MethodWeaver
         var helperHandlers = new List<ExceptionHandler>();
         if (post.Count > 0)
         {
+            var skipPost = Instruction.Create(OpCodes.Nop);
+            helperBody.AddRange(LoadSlot(2, weaver.Types.BooleanReference));
+            helperBody.Add(Instruction.Create(OpCodes.Brfalse, skipPost));
             Guarded(helperBody, helperHandlers, list =>
             {
                 foreach (var contract in post)
@@ -319,6 +345,7 @@ internal sealed class MethodWeaver
                     EmitCheck(list, contract, HelperThis, HelperSource, rt.PostconditionFailed);
                 }
             });
+            helperBody.Add(skipPost);
         }
 
         if (core != null)
@@ -346,7 +373,7 @@ internal sealed class MethodWeaver
 
         // task = ContractRuntime.WhenCompleted(task, new object[] { ... }, helper);
         epilogue.Add(Instruction.Create(OpCodes.Ldloc, result));
-        epilogue.Add(Instruction.Create(OpCodes.Ldc_I4, 2 + slots.Count));
+        epilogue.Add(Instruction.Create(OpCodes.Ldc_I4, 3 + slots.Count));
         epilogue.Add(Instruction.Create(OpCodes.Newarr, weaver.Types.ObjectReference));
         void Store(int index, IEnumerable<Instruction> load, TypeReference valueType)
         {
@@ -367,9 +394,10 @@ internal sealed class MethodWeaver
         }
 
         Store(1, outer != null ? new[] { Instruction.Create(OpCodes.Ldloc, outer) } : new[] { Instruction.Create(OpCodes.Ldc_I4_0) }, weaver.Types.BooleanReference);
+        Store(2, postOn != null ? new[] { Instruction.Create(OpCodes.Ldloc, postOn) } : new[] { Instruction.Create(OpCodes.Ldc_I4_0) }, weaver.Types.BooleanReference);
         for (var i = 0; i < slots.Count; i++)
         {
-            Store(2 + i, new[] { Instruction.Create(OpCodes.Ldloc, slots[i].variable) }, slots[i].type);
+            Store(3 + i, new[] { Instruction.Create(OpCodes.Ldloc, slots[i].variable) }, slots[i].type);
         }
 
         epilogue.Add(Instruction.Create(OpCodes.Ldnull));
@@ -458,6 +486,7 @@ internal sealed class MethodWeaver
         Func<IEnumerable<Instruction>> loadThis, Func<Instruction> loadCondition, bool virtualCall)
     {
         var skip = Instruction.Create(OpCodes.Nop);
+        EmitLevelGate(list, 3, skip);
         if (loadCondition != null)
         {
             list.Add(loadCondition());
@@ -471,6 +500,14 @@ internal sealed class MethodWeaver
             inner.Add(Instruction.Create(virtualCall ? OpCodes.Callvirt : OpCodes.Call, weaver.SelfRef(type, core)));
         });
         list.Add(skip);
+    }
+
+    /// <summary>if (ContractRuntime.CurrentLevel &lt; level) goto skip;</summary>
+    private void EmitLevelGate(List<Instruction> list, int minimum, Instruction skip)
+    {
+        list.Add(Instruction.Create(OpCodes.Ldsfld, rt.CurrentLevel));
+        list.Add(Instruction.Create(OpCodes.Ldc_I4, minimum));
+        list.Add(Instruction.Create(OpCodes.Blt, skip));
     }
 
     /// <summary>
